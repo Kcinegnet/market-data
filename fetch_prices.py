@@ -8,8 +8,9 @@ import time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-import requests
 import yfinance as yf
+from yfinance.const import EQUITY_SCREENER_EQ_MAP
+from yfinance.data import YfData
 
 OUT = "out"
 MIN_PRICE = 1.0        # last close, dollars
@@ -17,33 +18,79 @@ MIN_DOLLAR_VOL = 1e6   # 50-day average dollar volume
 MIN_FRESH = 2000       # publish nothing if fewer names have the latest bar
 BATCH = 100
 INDEXES = ["^GSPC", "^NDX", "^VIX", "SPY", "QQQ", "IWM", "RSP", "HYG", "TLT"]
-UA = {"User-Agent": "Mozilla/5.0", "Accept": "application/json, text/plain, */*"}
-SKIP = re.compile(r"\b(warrants?|rights?|preferred|notes?|debentures?|etns?)\b", re.I)
+SKIP = re.compile(r"\b(?:warrants?|rights?|preferred|notes?|debentures?|etns?)\b", re.I)
 COLS = ["date", "symbol", "open", "high", "low", "close", "volume"]
 
 
 def universe():
-    """Symbol, name, sector, industry, market cap. Falls back to exchange lists."""
-    try:
-        r = requests.get("https://api.nasdaq.com/api/screener/stocks?tableonly=true&download=true",
-                         headers=UA, timeout=60)
-        r.raise_for_status()
-        u = pd.DataFrame(r.json()["data"]["rows"])
-        u["last"] = pd.to_numeric(u["lastsale"].str.replace(r"[$,]", "", regex=True), errors="coerce")
-        u = u[u["last"].isna() | (u["last"] >= MIN_PRICE)]
-        u = u.rename(columns={"marketCap": "market_cap"})
-    except Exception as e:
-        print("screener failed, using exchange lists:", e)
-        base = "https://www.nasdaqtrader.com/dynamic/SymDir/"
-        a = pd.read_csv(base + "nasdaqlisted.txt", sep="|").rename(columns={"Symbol": "symbol"})
-        b = pd.read_csv(base + "otherlisted.txt", sep="|").rename(columns={"ACT Symbol": "symbol"})
-        u = pd.concat([a, b]).rename(columns={"Security Name": "name"})
-        u = u[(u["ETF"] == "N") & (u["Test Issue"] == "N")]
-    u = u.reindex(columns=["symbol", "name", "sector", "industry", "market_cap"])
-    u["symbol"] = u["symbol"].astype(str).str.strip()
-    u = u[~u["symbol"].str.contains(r"[\^$]") & ~u["name"].fillna("").str.contains(SKIP)]
-    u["symbol"] = u["symbol"].str.replace(r"[./]", "-", regex=True)
+    """Every listed US stock from the exchange symbol lists."""
+    base = "https://www.nasdaqtrader.com/dynamic/SymDir/"
+    a = pd.read_csv(base + "nasdaqlisted.txt", sep="|", keep_default_na=False)
+    b = pd.read_csv(base + "otherlisted.txt", sep="|", keep_default_na=False)
+    u = pd.concat([a.rename(columns={"Symbol": "symbol"}), b.rename(columns={"ACT Symbol": "symbol"})])
+    u = u.rename(columns={"Security Name": "name"})
+    u = u[(u["ETF"] == "N") & (u["Test Issue"] == "N")][["symbol", "name"]]
+    u = u[~u["symbol"].str.contains(r"[\^$]") & ~u["name"].str.contains(SKIP)]
+    u["symbol"] = u["symbol"].str.strip().str.replace(r"[./]", "-", regex=True)
     return u.drop_duplicates("symbol").sort_values("symbol")
+
+
+def industries():
+    """Yahoo sector, industry and live quote for every US stock, one industry at a time."""
+    tags, quotes, failed = [], {}, 0
+    for sector, names in EQUITY_SCREENER_EQ_MAP["industry"].items():
+        for ind in sorted(names):
+            q = yf.EquityQuery("and", [yf.EquityQuery("eq", ["region", "us"]),
+                                       yf.EquityQuery("eq", ["industry", ind])])
+            off, total = 0, 1
+            while off < total:
+                for attempt in range(3):
+                    try:
+                        r = yf.screen(q, offset=off, size=250, sortField="ticker", sortAsc=True)
+                        break
+                    except Exception as e:
+                        r, err = None, e
+                        time.sleep(5 * (attempt + 1))
+                if r is None:
+                    print("industry failed:", ind, err)
+                    failed += 1
+                    break
+                total = r.get("total", 0)
+                for x in r.get("quotes", []):
+                    quotes[x["symbol"]] = x
+                    tags.append((x["symbol"], sector, ind, x.get("marketCap")))
+                off += 250
+                time.sleep(0.2)
+    print(len(quotes), "names tagged,", failed, "industry pages failed", flush=True)
+    t = pd.DataFrame(tags, columns=["symbol", "sector", "industry", "market_cap"])
+    return t.drop_duplicates("symbol"), quotes
+
+
+def add_today(t, latest, quotes):
+    """Yahoo's daily history can lag after the close. Fill the last bar from live quotes."""
+    last = t.groupby("symbol")["date"].max()
+    stale = list(last.index[last < latest])
+    need = [s for s in stale if s not in quotes]
+    for i in range(0, len(need), BATCH):
+        try:
+            r = YfData().get_raw_json("https://query1.finance.yahoo.com/v7/finance/quote",
+                                      params={"symbols": ",".join(need[i:i + BATCH]), "formatted": "false"})
+            quotes.update({x["symbol"]: x for x in r["quoteResponse"]["result"]})
+        except Exception as e:
+            print("quote batch failed:", e)
+        time.sleep(0.5)
+    rows = []
+    for s in stale:
+        x = quotes.get(s, {})
+        v = [x.get("regularMarket" + k) for k in ("Open", "DayHigh", "DayLow", "Price", "Volume")]
+        if x.get("regularMarketTime") and all(v[:4]):
+            day = dt.datetime.fromtimestamp(x["regularMarketTime"], ZoneInfo("America/New_York"))
+            if day.strftime("%Y-%m-%d") == latest:
+                rows.append([latest, s] + [round(float(k), 4) for k in v[:4]] + [int(v[4] or 0)])
+    print(len(stale), "names lacked the", latest, "bar,", len(rows), "filled from quotes", flush=True)
+    if rows:
+        t = pd.concat([t, pd.DataFrame(rows, columns=COLS)], ignore_index=True)
+    return t.sort_values(["symbol", "date"], ignore_index=True)
 
 
 def pull(symbols, period):
@@ -92,11 +139,13 @@ def main():
         return
     os.makedirs(OUT, exist_ok=True)
     idx = pull(INDEXES, "2y")
-    latest = idx.loc[idx["symbol"] == "SPY", "date"].max()
+    latest = idx.loc[idx["symbol"] == "^GSPC", "date"].max()
+    idx = add_today(idx, latest, {})
     u = universe()
     print(len(u), "symbols to pull, latest session", latest, flush=True)
     p = pull(u["symbol"], "18mo")
-    p = p[p["date"] <= latest]
+    tags, quotes = industries()
+    p = add_today(p[p["date"] <= latest], latest, quotes)
     tail = p.groupby("symbol").tail(50)
     dv = (tail["close"] * tail["volume"]).groupby(tail["symbol"]).mean()
     last = p.groupby("symbol").tail(1).set_index("symbol")
@@ -106,7 +155,14 @@ def main():
     if fresh < MIN_FRESH:
         sys.exit(f"only {fresh} names current, keeping last night's files")
     p = p[p["symbol"].isin(keep)]
-    u = u[u["symbol"].isin(keep)].copy()
+    u = u[u["symbol"].isin(keep)].merge(tags, on="symbol", how="left")
+    try:  # keep last night's labels for anything Yahoo skipped tonight
+        old = pd.read_csv(f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/data/universe.csv",
+                          keep_default_na=False, na_values=[""]).set_index("symbol")
+        for c in ("sector", "industry"):
+            u[c] = u[c].fillna(u["symbol"].map(old[c]))
+    except Exception as e:
+        print("no earlier labels:", e)
     u["last_date"] = u["symbol"].map(last["date"])
     u["avg_dollar_vol_50d"] = u["symbol"].map(dv).round(0)
     p.to_csv(f"{OUT}/us_ohlc.csv.gz", index=False)
@@ -114,6 +170,7 @@ def main():
     idx.to_csv(f"{OUT}/index_ohlc.csv", index=False)
     u.to_csv(f"{OUT}/universe.csv", index=False)
     status = {"latest_session": latest, "names": len(keep), "names_current": fresh,
+              "names_with_industry": int(u["industry"].notna().sum()),
               "built_et": now.strftime("%Y-%m-%d %H:%M")}
     with open(f"{OUT}/status.json", "w") as f:
         json.dump(status, f, indent=1)
