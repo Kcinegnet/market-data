@@ -37,23 +37,21 @@ def universe():
 
 def industries():
     """Yahoo sector, industry and live quote for every US stock, one industry at a time."""
-    tags, quotes, failed = [], {}, 0
-    for sector, names in EQUITY_SCREENER_EQ_MAP["industry"].items():
-        for ind in sorted(names):
+    tags, quotes = [], {}
+    todo = [(s, i) for s, names in EQUITY_SCREENER_EQ_MAP["industry"].items() for i in sorted(names)]
+    for attempt in range(4):
+        redo = []
+        for sector, ind in todo:
             q = yf.EquityQuery("and", [yf.EquityQuery("eq", ["region", "us"]),
                                        yf.EquityQuery("eq", ["industry", ind])])
             off, total = 0, 1
             while off < total:
-                for attempt in range(3):
-                    try:
-                        r = yf.screen(q, offset=off, size=250, sortField="ticker", sortAsc=True)
-                        break
-                    except Exception as e:
-                        r, err = None, e
-                        time.sleep(5 * (attempt + 1))
-                if r is None:
-                    print("industry failed:", ind, err)
-                    failed += 1
+                try:
+                    r = yf.screen(q, offset=off, size=250, sortField="ticker", sortAsc=True)
+                except Exception as e:
+                    print("will retry", ind, "-", e, flush=True)
+                    redo.append((sector, ind))
+                    time.sleep(15)
                     break
                 total = r.get("total", 0)
                 for x in r.get("quotes", []):
@@ -61,7 +59,11 @@ def industries():
                     tags.append((x["symbol"], sector, ind, x.get("marketCap")))
                 off += 250
                 time.sleep(0.2)
-    print(len(quotes), "names tagged,", failed, "industry pages failed", flush=True)
+        todo = redo
+        if not todo:
+            break
+        time.sleep(30)
+    print(len(quotes), "names tagged, industries skipped:", [i for _, i in todo], flush=True)
     t = pd.DataFrame(tags, columns=["symbol", "sector", "industry", "market_cap"])
     return t.drop_duplicates("symbol"), quotes
 
@@ -143,8 +145,8 @@ def main():
     idx = add_today(idx, latest, {})
     u = universe()
     print(len(u), "symbols to pull, latest session", latest, flush=True)
-    p = pull(u["symbol"], "18mo")
     tags, quotes = industries()
+    p = pull(u["symbol"], "18mo")
     p = add_today(p[p["date"] <= latest], latest, quotes)
     tail = p.groupby("symbol").tail(50)
     dv = (tail["close"] * tail["volume"]).groupby(tail["symbol"]).mean()
