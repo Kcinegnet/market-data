@@ -1,0 +1,35 @@
+name: Nightly prices
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "12 20 * * 1-5"
+    - cron: "12 21 * * 1-5"
+    - cron: "37 1 * * 2-6"
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: prices
+jobs:
+  prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q yfinance pandas requests
+      - run: python fetch_prices.py
+      - name: Publish to the data branch
+        run: |
+          [ -f out/status.json ] || exit 0
+          cd out
+          git init -q -b data
+          git add .
+          git -c user.name=price-bot -c user.email=price-bot@users.noreply.github.com commit -qm "Prices $(date -u +%F)"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
+      - name: Keep the schedule on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/nightly.yml/enable"
